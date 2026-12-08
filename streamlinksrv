@@ -35,7 +35,6 @@ from shlex import split as argsplit
 from string import printable
 from textwrap import dedent
 from contextlib import contextmanager
-from collections import OrderedDict
 
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ForkingMixIn
@@ -71,7 +70,7 @@ _loglevel = LOGLEVEL = "info"  # "critical", "error", "warning", "info", "debug"
 LOGGER = logging.getLogger("streamlink.streamlinksrv")
 STREAM_SYNONYMS = ["best", "worst", "best-unfiltered", "worst-unfiltered"]
 PARSER = None
-PLUGIN_ARGS = False
+PLUGIN_ARGS = set()  # plugins whose arguments are already in PARSER
 
 STREAM_PASSTHROUGH = ["hls", "http", "hls-multi", "dash"]
 XDG_CONFIG_HOME = "/home/root/.config"
@@ -712,17 +711,18 @@ def setupHttpSession(streamlink, args):
         streamlink.set_option("http-timeout", args.http_timeout)
 
 
-def setup_plugin_args(streamlink):
-    """Adds plugin argument data to the argument parser."""
+def setup_plugin_args(pluginname, arguments):
+    """Adds the arguments of one plugin to the argument parser (once).
 
-    plugin_args = PARSER.add_argument_group("Plugin options")
-    for pname, plugin in streamlink.plugins.get_loaded().items():
-        group = PARSER.add_argument_group(pname.capitalize(), parent=plugin_args)
-
-        for parg in plugin.arguments or []:
-            group.add_argument(parg.argument_name(pname), **parg.options)
-
-    return True
+    The plugin of the request: with the lazy plugin loading of streamlink the other
+    plugins are not loaded, get_loaded() would not have it.
+    """
+    if pluginname in PLUGIN_ARGS:
+        return
+    PLUGIN_ARGS.add(pluginname)
+    group = PARSER.add_argument_group(pluginname.capitalize())
+    for parg in arguments or []:
+        group.add_argument(parg.argument_name(pluginname), **parg.options)
 
 
 def setup_plugin_options(streamlink, plugin, args, pluginname):
@@ -759,20 +759,14 @@ def setup_plugin_options(streamlink, plugin, args, pluginname):
     return options
 
 
-def setup_config_files(streamlink, url):
-    config_files = []
-    pluginclass = None
-
-    if url:
-        with ignored(NoPluginError):
-            pluginname, pluginclass, resolved_url = streamlink.resolve_url(url)
-            config_files += ["{0}.{1}".format(fn, pluginname) for fn in CONFIG_FILES]
+def setup_config_files(pluginname):
+    config_files = ["{0}.{1}".format(fn, pluginname) for fn in CONFIG_FILES]
 
     for config_file in filter(os.path.isfile, CONFIG_FILES):
         config_files.append(config_file)
         break
 
-    return (config_files, pluginclass(streamlink, resolved_url))
+    return config_files
 
 
 def setup_args(arglist, config_files=[], ignore_unknown=False):
@@ -802,45 +796,37 @@ def Stream(streamlink, http, url, argstr, quality):
     fd = None
     not_stream_opened = True
     try:
-        # setup plugin, http & stream specific options
-        args = plugin = None
-        if PARSER:
-            global PLUGIN_ARGS
-            if not PLUGIN_ARGS:
-                PLUGIN_ARGS = setup_plugin_args(streamlink)
-            config_files, plugin = setup_config_files(streamlink, url)
-            if config_files or argstr:
-                arglist = argsplit(" -{}".format(argstr[0])) if argstr else []
-                try:
-                    args = setup_args(arglist, config_files=config_files, ignore_unknown=False)
-                except Exception:
-                    return sendOfflineMP4(http, send_headers=not_stream_opened)
-                else:
-                    _loglevel = args.loglevel
-                    logger.root.setLevel(_loglevel)
-                    setupHttpSession(streamlink, args)
-                    setupTransportOpts(streamlink, args)
+        # the plugin of the URL first: its config file and its arguments
+        pluginname, pluginclass, resolved_url = streamlink.resolve_url(url)
+        setup_plugin_args(pluginname, pluginclass.arguments)
+        # always parsed (also without config files and URL options): the defaults are needed as well
+        try:
+            arglist = argsplit(" -{}".format(argstr[0])) if argstr else []
+        except ValueError as err:  # e.g. an open quote
+            LOGGER.error("Options of the URL: {0}".format(err))
+            return sendOfflineMP4(http, send_headers=not_stream_opened)
+        args = setup_args(arglist, config_files=setup_config_files(pluginname), ignore_unknown=False)
+        _loglevel = args.loglevel
+        logger.root.setLevel(_loglevel)
+        setupHttpSession(streamlink, args)
+        setupTransportOpts(streamlink, args)
 
         if LOGLEVEL in ["trace", "debug"]:
             logger.root.setLevel(LOGLEVEL)
 
-        pluginname = streamlink.resolve_url(url)[0] if plugin else ""
-        if not plugin:
-            pluginname, pluginclass, resolved_url = streamlink.resolve_url(url)
-            plugin = plugin(resolved_url)
-
-        if PARSER and PLUGIN_ARGS and args:
-            setup_plugin_options(streamlink, plugin, args, pluginname)
-            log_current_arguments(streamlink, args, url, quality)
-
-        LOGGER.info("Found matching plugin {0} for URL {1}".format(pluginname, url))
         if pluginname == "youtube":
             # YouTube refuses the default streamlink User-Agent (UNPLAYABLE / consent page)
             streamlink.set_option("http-headers", {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"})
-        if args:
-            streams = plugin.streams(stream_types=args.stream_types, sorting_excludes=args.stream_sorting_excludes)
 
-        if any((not streams, not args)):
+        # the plugin is created with its options (config files and URL): set later, they were lost
+        options = setup_plugin_options(streamlink, pluginclass, args, pluginname)
+        log_current_arguments(streamlink, args, url, quality)
+        plugin = pluginclass(streamlink, resolved_url, options)
+
+        LOGGER.info("Found matching plugin {0} for URL {1}".format(pluginname, url))
+        streams = plugin.streams(stream_types=args.stream_types, sorting_excludes=args.stream_sorting_excludes)
+
+        if not streams:
             LOGGER.error("No playable streams found on this URL: {0}".format(url))
             return sendOfflineMP4(http, send_headers=not_stream_opened)
 
