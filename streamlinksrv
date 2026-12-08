@@ -27,8 +27,6 @@ import warnings
 
 from platform import node as hostname
 from requests import __version__ as requests_version
-from six import itervalues, iteritems
-from six.moves.urllib_parse import unquote
 from websocket import __version__ as websocket_version
 
 from shlex import split as argsplit
@@ -37,6 +35,7 @@ from textwrap import dedent
 from contextlib import contextmanager
 
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import unquote
 from socketserver import ForkingMixIn
 
 
@@ -48,13 +47,12 @@ except ImportError:
 import streamlink.logger as logger
 from streamlink import PluginError, NoStreamsError, NoPluginError, StreamError
 from streamlink import Streamlink
-from streamlink import plugins
 from streamlink.exceptions import FatalPluginError
 from streamlink import __version__ as streamlink_version
 from streamlink.options import Options
 from streamlink.utils.args import comma_list, comma_list_filter, filesize, keyvalue, num
 from streamlink.utils.times import hours_minutes_seconds_float
-from streamlink.stream import HTTPStream
+from streamlink.stream.http import HTTPStream
 from streamlink.stream.ffmpegmux import MuxedStream
 
 
@@ -73,6 +71,23 @@ PARSER = None
 PLUGIN_ARGS = set()  # plugins whose arguments are already in PARSER
 
 STREAM_PASSTHROUGH = ["hls", "http", "hls-multi", "dash"]
+# arguments removed in streamlink 7.0 -> (streamlink option they map to now, type), None = no effect any more
+REMOVED_ARGS = {
+    "--hls-segment-attempts": ("stream-segment-attempts", num(int, ge=1)),
+    "--hls-segment-threads": ("stream-segment-threads", num(int, ge=1, le=10)),
+    "--hls-segment-timeout": ("stream-segment-timeout", num(float, gt=0)),
+    "--hls-timeout": ("stream-timeout", num(float, gt=0)),
+    "--http-stream-timeout": ("stream-timeout", num(float, gt=0)),
+    "--hds-live-edge": None,
+    "--hds-segment-attempts": None,
+    "--hds-segment-threads": None,
+    "--hds-segment-timeout": None,
+    "--hds-timeout": None,
+    "--rtmp-proxy": None,
+    "--rtmp-rtmpdump": None,
+    "--rtmpdump": None,
+    "--rtmp-timeout": None,
+}
 XDG_CONFIG_HOME = "/home/root/.config"
 XDG_STATE_HOME = "/home/root/.local/state"
 CONFIG_FILES = [
@@ -104,7 +119,7 @@ def ignored(*exceptions):
 
 def resolve_stream_name(streams, stream_name):
     if stream_name in STREAM_SYNONYMS and stream_name in streams:
-        for name, stream in iteritems(streams):
+        for name, stream in streams.items():
             if stream is streams[stream_name] and name not in STREAM_SYNONYMS:
                 return name
 
@@ -115,7 +130,7 @@ def format_valid_streams(plugin, streams):
     delimiter = ", "
     validstreams = []
 
-    for name, stream in sorted(iteritems(streams), key=lambda stream: plugin.stream_weight(stream[0])):
+    for name, stream in sorted(streams.items(), key=lambda stream: plugin.stream_weight(stream[0])):
         if name in STREAM_SYNONYMS:
             continue
 
@@ -329,6 +344,11 @@ def build_parser():
         metavar="HTTPS_PROXY",
     )
     http.add_argument(
+        "--http-cookies-file",
+        metavar="FILENAME",
+        action="append",
+    )
+    http.add_argument(
         "--http-cookie",
         metavar="KEY=VALUE",
         type=keyvalue,
@@ -374,15 +394,9 @@ def build_parser():
     )
 
     transport = PARSER.add_argument_group("Stream transport options")
-    transport.add_argument(
-        "--hds-live-edge",
-        type=num(float, gt=0),
-        metavar="SECONDS",
-    )
-    transport.add_argument("--hds-segment-attempts", help=argparse.SUPPRESS)
-    transport.add_argument("--hds-segment-threads", help=argparse.SUPPRESS)
-    transport.add_argument("--hds-segment-timeout", help=argparse.SUPPRESS)
-    transport.add_argument("--hds-timeout", help=argparse.SUPPRESS)
+    # arguments removed in streamlink 7.0, still accepted so that old config files keep working
+    for name in REMOVED_ARGS:
+        transport.add_argument(name, help=argparse.SUPPRESS)
     transport.add_argument(
         "--hls-live-edge",
         type=num(int, ge=1),
@@ -398,9 +412,6 @@ def build_parser():
         "--hls-playlist-reload-time",
         metavar="TIME",
     )
-    transport.add_argument("--hls-segment-attempts", help=argparse.SUPPRESS)
-    transport.add_argument("--hls-segment-threads", help=argparse.SUPPRESS)
-    transport.add_argument("--hls-segment-timeout", help=argparse.SUPPRESS)
     transport.add_argument(
         "--hls-segment-ignore-names",
         metavar="NAMES",
@@ -416,8 +427,6 @@ def build_parser():
         type=comma_list,
         metavar="CODE",
     )
-    transport.add_argument("--hls-timeout", help=argparse.SUPPRESS)
-
     transport.add_argument(
         "--hls-start-offset",
         type=hours_minutes_seconds_float,
@@ -430,15 +439,24 @@ def build_parser():
         """,
     )
     transport.add_argument(
-        "--hls-duration",
+        "--stream-segmented-duration", "--hls-duration",
         type=hours_minutes_seconds_float,
         metavar="[[XX:]XX:]XX[.XX] | [XXh][XXm][XX[.XX]s]",
         help="""
-        Limit the playback duration, useful for watching segments of a stream.
+        Limit the playback duration of HLS, DASH and other segmented streams.
         The actual duration may be slightly longer, as it is rounded to the
-        nearest HLS segment.
+        nearest segment.
 
         Default is unlimited.
+        """,
+    )
+    transport.add_argument(
+        "--stream-segmented-queue-deadline", "--hls-segment-queue-threshold",
+        type=num(float, ge=0),
+        metavar="FACTOR",
+        help="""
+        End a segmented stream when no new segment was queued for this factor
+        times the segment duration (0 = never). Default is 3.
         """,
     )
     transport.add_argument(
@@ -449,22 +467,11 @@ def build_parser():
         "--http-add-audio",
         metavar="URL",
     )
-    transport.add_argument("--http-stream-timeout", help=argparse.SUPPRESS)
     transport.add_argument(
         "--ringbuffer-size",
         metavar="SIZE",
         type=filesize,
     )
-    transport.add_argument(
-        "--rtmp-proxy",
-        metavar="PROXY",
-    )
-    transport.add_argument(
-        "--rtmp-rtmpdump",
-        metavar="FILENAME",
-    )
-    transport.add_argument("--rtmpdump", help=argparse.SUPPRESS)
-    transport.add_argument("--rtmp-timeout", help=argparse.SUPPRESS)
     transport.add_argument(
         "--stream-segment-attempts",
         type=num(int, ge=1),
@@ -497,6 +504,16 @@ def build_parser():
     transport.add_argument(
         "--ffmpeg-ffmpeg",
         metavar="FILENAME",
+    )
+    transport.add_argument(
+        "--ffmpeg-validation-timeout",
+        type=num(float, gt=0),
+        metavar="TIMEOUT",
+    )
+    transport.add_argument(
+        "--ffmpeg-loglevel",
+        type=str,
+        metavar="LOGLEVEL",
     )
     transport.add_argument(
         "--ffmpeg-verbose",
@@ -591,51 +608,33 @@ def setupTransportOpts(streamlink, args):
     if args.hls_start_offset:
         streamlink.set_option("hls-start-offset", args.hls_start_offset)
 
-    if args.hls_duration:
-        streamlink.set_option("hls-duration", args.hls_duration)
+    if args.stream_segmented_duration:
+        streamlink.set_option("stream-segmented-duration", args.stream_segmented_duration)
+
+    if args.stream_segmented_queue_deadline is not None:
+        streamlink.set_option("stream-segmented-queue-deadline", args.stream_segmented_queue_deadline)
 
     if args.hls_live_restart:
         streamlink.set_option("hls-live-restart", args.hls_live_restart)
 
-    if args.hds_live_edge:
-        streamlink.set_option("hds-live-edge", args.hds_live_edge)
-
-    if args.http_add_audio:
-        streamlink.set_option("http-add-audio", args.http_add_audio)
-
     if args.ringbuffer_size:
         streamlink.set_option("ringbuffer-size", args.ringbuffer_size)
 
-    if args.rtmp_proxy:
-        streamlink.set_option("rtmp-proxy", args.rtmp_proxy)
-
-    if args.rtmp_rtmpdump:
-        streamlink.set_option("rtmp-rtmpdump", args.rtmp_rtmpdump)
-    elif args.rtmpdump:
-        streamlink.set_option("rtmp-rtmpdump", args.rtmpdump)
-
-    # deprecated
-    if args.hds_segment_attempts:
-        streamlink.set_option("hds-segment-attempts", args.hds_segment_attempts)
-    if args.hds_segment_threads:
-        streamlink.set_option("hds-segment-threads", args.hds_segment_threads)
-    if args.hds_segment_timeout:
-        streamlink.set_option("hds-segment-timeout", args.hds_segment_timeout)
-    if args.hds_timeout:
-        streamlink.set_option("hds-timeout", args.hds_timeout)
-    if args.hls_segment_attempts:
-        streamlink.set_option("hls-segment-attempts", args.hls_segment_attempts)
-    if args.hls_segment_threads:
-        streamlink.set_option("hls-segment-threads", args.hls_segment_threads)
-    if args.hls_segment_timeout:
-        streamlink.set_option("hls-segment-timeout", args.hls_segment_timeout)
-    if args.hls_timeout:
-        streamlink.set_option("hls-timeout", args.hls_timeout)
-    if args.http_stream_timeout:
-        streamlink.set_option("http-stream-timeout", args.http_stream_timeout)
-
-    if args.rtmp_timeout:
-        streamlink.set_option("rtmp-timeout", args.rtmp_timeout)
+    # arguments removed in streamlink 7.0: map them to the current options or say that they do nothing
+    for name, target in REMOVED_ARGS.items():
+        value = getattr(args, name[2:].replace("-", "_"))
+        if value is None:
+            continue
+        if target is None:
+            LOGGER.warning("{0} was removed in streamlink 7.0 and has no effect".format(name))
+            continue
+        option, convert = target
+        try:
+            streamlink.set_option(option, convert(value))
+        except (ValueError, argparse.ArgumentTypeError) as err:
+            LOGGER.warning("{0}={1}: {2}".format(name, value, err))
+            continue
+        LOGGER.debug("{0} was removed in streamlink 7.0, set as {1}".format(name, option))
 
     # generic stream- arguments take precedence over deprecated stream-type arguments
     if args.stream_segment_attempts:
@@ -652,6 +651,10 @@ def setupTransportOpts(streamlink, args):
 
     if args.ffmpeg_ffmpeg:
         streamlink.set_option("ffmpeg-ffmpeg", args.ffmpeg_ffmpeg)
+    if args.ffmpeg_validation_timeout:
+        streamlink.set_option("ffmpeg-validation-timeout", args.ffmpeg_validation_timeout)
+    if args.ffmpeg_loglevel:
+        streamlink.set_option("ffmpeg-loglevel", args.ffmpeg_loglevel)
     if args.ffmpeg_verbose:
         streamlink.set_option("ffmpeg-verbose", args.ffmpeg_verbose)
     if args.ffmpeg_verbose_path:
@@ -665,23 +668,32 @@ def setupTransportOpts(streamlink, args):
     if args.ffmpeg_copyts:
         streamlink.set_option("ffmpeg-copyts", True)
     if args.ffmpeg_start_at_zero:
-        streamlink.set_option("ffmpeg-start-at-zero", False)
+        streamlink.set_option("ffmpeg-start-at-zero", True)
 
     if args.mux_subtitles:
         streamlink.set_option("mux-subtitles", args.mux_subtitles)
+    if args.hls_segment_stream_data:
+        streamlink.set_option("hls-segment-stream-data", True)
 
-    streamlink.set_option("subprocess-errorlog", args.subprocess_errorlog)
-    streamlink.set_option("subprocess-errorlog-path", args.subprocess_errorlog_path)
+    # no streamlink option any more: accepted for old config files, but they do nothing
+    for name, value in (("--subprocess-errorlog", args.subprocess_errorlog),
+                        ("--subprocess-errorlog-path", args.subprocess_errorlog_path)):
+        if value:
+            LOGGER.warning("{0} is not a streamlink option any more and has no effect".format(name))
     streamlink.set_option("locale", args.locale)
 
 
 def setupHttpSession(streamlink, args):
     """Sets the global HTTP settings, such as proxy and headers."""
-    if args.http_proxy:
-        streamlink.set_option("http-proxy", args.http_proxy)
+    # since streamlink 3.0 one proxy option serves HTTP and HTTPS (https-proxy is deprecated)
+    if args.http_proxy or args.https_proxy:
+        streamlink.set_option("http-proxy", args.http_proxy or args.https_proxy)
 
-    if args.https_proxy:
-        streamlink.set_option("https-proxy", args.https_proxy)
+    if args.http_cookies_file:
+        try:
+            streamlink.set_option("http-cookies-files", args.http_cookies_file)
+        except (OSError, ValueError) as err:
+            LOGGER.warning("--http-cookies-file: {0}".format(err))
 
     if args.http_cookie:
         streamlink.set_option("http-cookies", dict(args.http_cookie))
@@ -712,17 +724,35 @@ def setupHttpSession(streamlink, args):
 
 
 def setup_plugin_args(pluginname, arguments):
-    """Adds the arguments of one plugin to the argument parser (once).
-
-    The plugin of the request: with the lazy plugin loading of streamlink the other
-    plugins are not loaded, get_loaded() would not have it.
-    """
+    """Adds the arguments of one plugin to the argument parser (once)."""
     if pluginname in PLUGIN_ARGS:
         return
     PLUGIN_ARGS.add(pluginname)
     group = PARSER.add_argument_group(pluginname.capitalize())
     for parg in arguments or []:
-        group.add_argument(parg.argument_name(pluginname), **parg.options)
+        name = parg.argument_name(pluginname)
+        try:
+            group.add_argument(name, **parg.options)
+        except argparse.ArgumentError as err:
+            # e.g. a sideloaded plugin "http" with an argument "header" (--http-header)
+            LOGGER.warning("Plugin {0}: argument {1} not added: {2}".format(pluginname, name, err))
+
+
+def setup_all_plugin_args(streamlink):
+    """The arguments of all plugins, once at the start (the forked children inherit them).
+
+    A general config file may hold options of every plugin; with only the plugin of the
+    request registered, the others would be "unrecognized" and stop the parsing of the file.
+    iter_arguments() covers the lazily loaded plugins (_plugins.json) and the loaded ones
+    (eager loading of the images, sideloaded plugins).
+    """
+    iter_arguments = getattr(streamlink.plugins, "iter_arguments", None)
+    if iter_arguments:
+        for pluginname, arguments in iter_arguments():
+            setup_plugin_args(pluginname, arguments)
+    else:  # streamlink < 6.6: no lazy loading, all plugins are loaded
+        for pluginname, pluginclass in streamlink.plugins.get_loaded().items():
+            setup_plugin_args(pluginname, pluginclass.arguments)
 
 
 def setup_plugin_options(streamlink, plugin, args, pluginname):
@@ -790,6 +820,15 @@ def conv_argitems_to_arglist(argitems):
     return arglist
 
 
+def alt_stream_names(streams, stream_name):
+    """<name>_alt, <name>_alt2, ...: further streams of the same name and type, in number order."""
+    if stream_name in STREAM_SYNONYMS or re.search(r"_alt\d*$", stream_name):
+        return []
+    alt_re = re.compile(re.escape(stream_name) + r"_alt(\d*)")
+    found = ((alt_re.fullmatch(k), k) for k in streams)
+    return [k for m, k in sorted((int(m.group(1) or 1), k) for m, k in found if m)]
+
+
 def Stream(streamlink, http, url, argstr, quality):
     global PARSER, _loglevel
 
@@ -798,6 +837,7 @@ def Stream(streamlink, http, url, argstr, quality):
     try:
         # the plugin of the URL first: its config file and its arguments
         pluginname, pluginclass, resolved_url = streamlink.resolve_url(url)
+        # a plugin that came after the start (sideloaded)
         setup_plugin_args(pluginname, pluginclass.arguments)
         # always parsed (also without config files and URL options): the defaults are needed as well
         try:
@@ -831,40 +871,32 @@ def Stream(streamlink, http, url, argstr, quality):
             return sendOfflineMP4(http, send_headers=not_stream_opened)
 
         LOGGER.info("Available streams: {0}".format(format_valid_streams(plugin, streams)))
-        stream = None
-        for stream_name in (resolve_stream_name(streams, s.strip()) for s in quality.split(',')):
-            if stream_name in streams:
-                stream = True
+        stream_name = None
+        for name in (resolve_stream_name(streams, s.strip()) for s in quality.split(",")):
+            if name in streams:
+                stream_name = name
                 break
 
-        if not stream:
-            if "best" in streams:
-                stream_name = "best"
-                LOGGER.info("The specified stream(s) '{0}' could not be found, using '{1}' stream".format(quality, stream_name))
-            else:
+        if not stream_name:
+            fallback = next((s for s in ("best", "best-unfiltered") if s in streams), None)
+            if not fallback:
                 LOGGER.error("The specified stream(s) '{0}' could not be found".format(quality))
                 return sendOfflineMP4(http, send_headers=not_stream_opened)
-
-        if not stream_name.endswith("_alt") and stream_name not in STREAM_SYNONYMS:
-            def _name_contains_alt(k):
-                return k.startswith(stream_name) and "_alt" in k
-
-            alt_streams = list(filter(lambda k: _name_contains_alt(k), sorted(streams.keys())))
-        else:
-            alt_streams = []
+            stream_name = resolve_stream_name(streams, fallback)
+            LOGGER.info("The specified stream(s) '{0}' could not be found, using '{1}' stream".format(quality, stream_name))
 
         if args.http_add_audio:
             http_add_audio = HTTPStream(streamlink, args.http_add_audio)
         else:
             http_add_audio = False
         prebuffer = None
-        stream_names = [stream_name] + alt_streams
+        stream_names = [stream_name, *alt_stream_names(streams, stream_name)]
         for stream_name in stream_names:
             stream = streams[stream_name]
             stream_type = type(stream).shortname()
 
-            if http_add_audio and stream_type in ("hls", "http", "rtmp"):
-                stream = MuxedStream(streamlink, stream, http_add_audio, add_audio=True)
+            if http_add_audio and stream_type in ("hls", "http"):
+                stream = MuxedStream(streamlink, stream, http_add_audio)
                 stream_type = "muxed-stream"
 
             # forece passthrough for YT hls
@@ -919,29 +951,11 @@ def Stream(streamlink, http, url, argstr, quality):
 
 
 class Streamlink2(Streamlink):
-    _loaded_plugins = None
-
-    def load_builtin_plugins(self):
-        if self.__class__._loaded_plugins is not None:
-            self._update_loaded_plugins()
-        else:
-            self.load_plugins(plugins.__path__[0])
-            if os.path.isdir(PLUGINS_DIR):
-                self.load_ext_plugins([PLUGINS_DIR])
-            self.__class__._loaded_plugins = self.plugins.copy()
-
-    def _update_loaded_plugins(self):
-        self.plugins = self.__class__._loaded_plugins.copy()
-        for plugin in itervalues(self.plugins):
-            plugin.session = self
-
-    def load_ext_plugins(self, dirs):
-        dirs = [os.path.expanduser(d) for d in dirs]
-        for directory in dirs:
-            if os.path.isdir(directory):
-                self.load_plugins(directory)
-            else:
-                LOGGER.warning("Plugin path {0} does not exist or is not a directory!".format(directory))
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # streamlink >= 6 no longer calls load_builtin_plugins(): add the user plugins here
+        if os.path.isdir(PLUGINS_DIR):
+            self.plugins.load_path(PLUGINS_DIR)
 
 
 class StreamHandler(BaseHTTPRequestHandler):
@@ -1011,7 +1025,11 @@ def start():
     LOGGER.debug("optparser:      {0}".format(__optparserversion__))
     LOGGER.debug("Requests({0}), Socks({1}), Websocket({2})".format(requests_version, socks_version, websocket_version))
 
-    streamlink = Streamlink2()
+    # the options of all plugins: a general config file may hold any of them
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        streamlink = Streamlink2()
+    setup_all_plugin_args(streamlink)
     del streamlink
     signal.signal(signal.SIGTSTP, signal.default_int_handler)
     signal.signal(signal.SIGQUIT, signal.default_int_handler)
