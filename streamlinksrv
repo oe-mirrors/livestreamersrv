@@ -1,14 +1,13 @@
-#!/usr/bin/python
+#!/usr/bin/python3
 #
-# Linux Python2/3 Streamlink Daemon
+# Linux Python 3 Streamlink Daemon
 #
 # Copyright (c) 2017 - 2021 Billy2011 @vuplus-support.org
 # Copyright (c) 2021-2024 jbleyel (python3 mod)
 # License: GPLv2+
 #
 
-__version__ = "1.8.4"
-__optparserversion__ = "0.3.1"
+__version__ = "1.8.7"
 
 import argparse
 import atexit
@@ -17,60 +16,74 @@ import logging
 import os
 import platform
 import re
-import shutil
 import signal
 import socket
 import sys
 import time
 import traceback
 import warnings
-
-from platform import node as hostname
-from requests import __version__ as requests_version
-from websocket import __version__ as websocket_version
-
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from shlex import split as argsplit
-from string import printable
-from textwrap import dedent
-from contextlib import contextmanager
-
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import unquote
 from socketserver import ForkingMixIn
+from string import printable
+from urllib.parse import unquote, urlparse
 
+from requests import __version__ as requests_version
+from requests.adapters import BaseAdapter
+from requests.exceptions import InvalidSchema
+from websocket import __version__ as websocket_version
 
 try:
     from socks import __version__ as socks_version
 except ImportError:
     socks_version = "N/A"
 
-import streamlink.logger as logger
-from streamlink import PluginError, NoStreamsError, NoPluginError, StreamError
-from streamlink import Streamlink
-from streamlink.exceptions import FatalPluginError
+from streamlink import NoPluginError, NoStreamsError, PluginError, StreamError, Streamlink
 from streamlink import __version__ as streamlink_version
+from streamlink import logger
 from streamlink.options import Options
+from streamlink.stream.ffmpegmux import MuxedStream
+from streamlink.stream.http import HTTPStream
 from streamlink.utils.args import comma_list, comma_list_filter, filesize, keyvalue, num
 from streamlink.utils.times import hours_minutes_seconds_float
-from streamlink.stream.http import HTTPStream
-from streamlink.stream.ffmpegmux import MuxedStream
 
 
-try:
-    from youtube_dl.version import __version__ as ytdl_version
-except ImportError:
-    ytdl_version = "N/A"
-
-PORT_NUMBER = 8088  # change it to 88 for livestreamersrv compatibility
-_loglevel = LOGLEVEL = "info"  # "critical", "error", "warning", "info", "debug", "trace" or "none"
+PORT_NUMBER = 8088
+LOGLEVEL = DEFAULT_LEVEL = "info"  # "critical", "error", "warning", "info", "debug", "trace" or "none"
+LOGLEVEL_CLI = None  # level of "manualstart debug|trace": wins over the config files and the URL
+LOGFILE = "/tmp/streamlinksrv.log"  # default log file of the daemon (RAM); logfile=none in the config: no file
+LOGFILE_MAX_BYTES = 1024 * 1024  # then the file moves to <file>.1 (one old file is kept)
+# /tmp is writable for everyone: no symlink is followed when the log file is opened
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 # do not change
 LOGGER = logging.getLogger("streamlink.streamlinksrv")
 STREAM_SYNONYMS = ["best", "worst", "best-unfiltered", "worst-unfiltered"]
 PARSER = None
 PLUGIN_ARGS = set()  # plugins whose arguments are already in PARSER
+# masked in the debug log: headers, cookies and query parameters often carry tokens;
+# setup_plugin_args() adds the secret plugin arguments
+SENSITIVE_ARGS = {"--http-header", "--http-cookie", "--http-query-param", "--http-proxy", "--https-proxy"}
+SESSION = None  # the streamlink session of the start: each forked child gets a copy of its own
 
 STREAM_PASSTHROUGH = ["hls", "http", "hls-multi", "dash"]
+# arguments with file paths or programs: allowed in the config files; in the URL of a request they are
+# ignored (the value of the config files stays), the channel still plays
+URL_FORBIDDEN_ARGS = (
+    "--ffmpeg-ffmpeg",
+    "--ffmpeg-verbose-path",
+    "--subprocess-errorlog-path",
+    "--http-ssl-cert",
+    "--http-ssl-cert-crt-key",
+    "--http-cookies-file",
+    "--logfile",
+    # the log of the box: --loglevel none would hide the request (also -l)
+    "--loglevel",
+    # memory / CPU of the box: a ring buffer of GBs, transcoding
+    "--ringbuffer-size",
+    "--ffmpeg-video-transcode",
+    "--ffmpeg-audio-transcode",
+)
 # arguments removed in streamlink 7.0 -> (streamlink option they map to now, type), None = no effect any more
 REMOVED_ARGS = {
     "--hls-segment-attempts": ("stream-segment-attempts", num(int, ge=1)),
@@ -89,32 +102,31 @@ REMOVED_ARGS = {
     "--rtmp-timeout": None,
 }
 XDG_CONFIG_HOME = "/home/root/.config"
-XDG_STATE_HOME = "/home/root/.local/state"
 CONFIG_FILES = [
-    os.path.expanduser(XDG_CONFIG_HOME + "/streamlink/config"),
-    os.path.expanduser(XDG_CONFIG_HOME + "/.streamlinkrc")
+    XDG_CONFIG_HOME + "/streamlink/config",
+    XDG_CONFIG_HOME + "/.streamlinkrc",
 ]
-PLUGINS_DIR = os.path.expanduser(XDG_CONFIG_HOME + "/streamlink/plugins")
-LOG_DIR = os.path.expanduser(XDG_STATE_HOME + "/streamlink/logs")
+PLUGINS_DIR = XDG_CONFIG_HOME + "/streamlink/plugins"
+OFFLINE_CLIP = "/usr/share/offline.mp4"  # sent instead of a stream on errors
+PIDFILE = "/var/run/streamlink.pid"
+SERVER_NAME = "Enigma2 Streamlink"
+PREBUFFER_SIZE = 8192  # read before the 200 goes out: the stream really delivers
+COPY_BUFSIZE = 64 * 1024
+STOP_TIMEOUT = 10  # s after SIGTERM, then SIGKILL
+KILL_TIMEOUT = 5  # s after SIGKILL
+REQUEST_TIMEOUT = 15  # s for the request line and headers of a connection
 
+_control_re = re.compile(r"[\x00-\x1f\x7f]")
+_secret_name_re = re.compile(r"header|token|cookie|param|session|password|passwd|secret|key")
 _printable_re = re.compile(r"[{0}]".format(printable))
 _option_re = re.compile(r"""
-    (?P<name>[\w-]+) # A option name, valid characters are A to z and dash.
+    (?P<name>[\w-]+) # an option name: letters, digits, "_" and "-"
     \s*
-    (?P<op>=)? # Separating the option and the value with a equals sign is
-               # common, but optional.
+    (?P<op>=)? # separating the option and the value with "=" is
+               # common, but optional
     \s*
-    (?P<value>.*) # The value, anything goes.
+    (?P<value>.*) # the value, anything goes
 """, re.VERBOSE)
-DEFAULT_LEVEL = "info"
-
-
-@contextmanager
-def ignored(*exceptions):
-    try:
-        yield
-    except exceptions:
-        pass
 
 
 def resolve_stream_name(streams, stream_name):
@@ -130,14 +142,11 @@ def format_valid_streams(plugin, streams):
     delimiter = ", "
     validstreams = []
 
-    for name, stream in sorted(streams.items(), key=lambda stream: plugin.stream_weight(stream[0])):
+    for name, stream in sorted(streams.items(), key=lambda item: plugin.stream_weight(item[0])):
         if name in STREAM_SYNONYMS:
             continue
 
-        def synonymfilter(n):
-            return stream is streams[n] and n is not name
-
-        synonyms = list(filter(synonymfilter, streams.keys()))
+        synonyms = [n for n, s in streams.items() if s is stream and n != name]
 
         if len(synonyms) > 0:
             joined = delimiter.join(synonyms)
@@ -148,43 +157,32 @@ def format_valid_streams(plugin, streams):
     return delimiter.join(validstreams)
 
 
-def test_stream(plugin, args, stream):
-    prebuffer = None
-    retry_open = args.retry_open if True else 1
-    for i in list(range(retry_open)):
+def test_stream(args, stream):
+    """Opens the stream and reads the first data, --retry-open times; returns (fd, prebuffer) or (None, None)."""
+    retry_open = args.retry_open or 1
+    for i in range(retry_open):
         stream_fd = None
         try:
             stream_fd = stream.open()
-            LOGGER.debug("Pre-buffering 8192 bytes")
-            prebuffer = stream_fd.read(8192)
+            LOGGER.debug("Pre-buffering {0} bytes".format(PREBUFFER_SIZE))
+            prebuffer = stream_fd.read(PREBUFFER_SIZE)
+            if prebuffer:
+                return stream_fd, prebuffer
+            LOGGER.error("Try {0}/{1}: No data returned from stream".format(i + 1, retry_open))
         except StreamError as err:
             LOGGER.error("Try {0}/{1}: Could not open stream {2} ({3})".format(i + 1, retry_open, stream, err))
-            return stream_fd, prebuffer
-        except IOError as err:
-            stream_fd.close()
-            LOGGER.error("Failed to read data from stream: {0}".format(err))
-        else:
-            break
-
-    if not prebuffer:
+        except OSError as err:
+            LOGGER.error("Try {0}/{1}: Failed to read data from stream: {2}".format(i + 1, retry_open, err))
         if stream_fd is not None:
             stream_fd.close()
-        LOGGER.error("No data returned from stream")
 
-    return stream_fd, prebuffer
+    return None, None
 
 
-def log_current_arguments(streamlink, args, url, quality):
-    global PARSER, LOGGER
-
+def log_current_arguments(args, url, quality):
+    """The arguments of a request (debug); the values of SENSITIVE_ARGS masked."""
     if not logger.root.isEnabledFor(logging.DEBUG):
         return
-
-    sensitive = set()
-    for pname, plugin in streamlink.plugins.get_loaded().items():
-        for parg in plugin.arguments or []:
-            if parg.sensitive:
-                sensitive.add(parg.argument_name(pname))
 
     LOGGER.debug("Arguments:")
     LOGGER.debug(" url={0}".format(url))
@@ -198,22 +196,119 @@ def log_current_arguments(streamlink, args, url, quality):
                 (option for option in action.option_strings if option.startswith("--")),
                 action.option_strings[0]
             ) if action.option_strings else action.dest
-            LOGGER.debug(" {0}={1}".format(name, value if name not in sensitive else '*' * 8))
+            LOGGER.debug(" {0}={1}".format(name, value if name not in SENSITIVE_ARGS else "*" * 8))
 
 
-def sendHeaders(http, status=200, type="text/html"):
+def format_size(size):
+    """1023 B, 1.5 KB, 312.4 MB, 2.0 GB (the unit after rounding: never "1024.0 KB")."""
+    for unit, digits in (("B", 0), ("KB", 1), ("MB", 1)):
+        if round(size, digits) < 1024:
+            return "{0:.{1}f} {2}".format(size, digits, unit)
+        size /= 1024.0
+    return "{0:.1f} GB".format(size)
+
+
+class LogFormatter(logger.StringFormatter):
+    """Time with milliseconds (HH:MM:SS.mmm), to lay the log next to the enigma2 and player logs."""
+
+    def formatTime(self, record, datefmt=None):
+        return "{0}.{1:03d}".format(time.strftime("%H:%M:%S", self.converter(record.created)), int(record.msecs))
+
+
+class LogFileHandler(logging.Handler):
+    """Appends every line to the log file; above LOGFILE_MAX_BYTES the file becomes <file>.1.
+
+    Opened per line (O_APPEND): every request is a forked process writing to the same file.
+    """
+
+    def __init__(self, filename):
+        super().__init__()
+        self.filename = filename
+
+    def emit(self, record):
+        try:
+            line = (self.format(record) + "\n").encode("utf-8", "replace")
+            try:
+                size = os.path.getsize(self.filename)
+                # not an empty file: a single line above the limit would move it again and again
+                if size and size + len(line) > LOGFILE_MAX_BYTES:
+                    self.rotate(len(line))
+            except OSError:
+                pass
+            fd = os.open(self.filename, os.O_WRONLY | os.O_APPEND | os.O_CREAT | O_NOFOLLOW, 0o644)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+        except Exception:
+            self.handleError(record)
+
+    def rotate(self, size):
+        """<file> -> <file>.1; locked, so that two processes do not both move (the second would
+        move the fresh file over the old log)."""
+        try:
+            import fcntl
+        except ImportError:  # not Linux
+            os.replace(self.filename, self.filename + ".1")
+            return
+        lock = os.open(self.filename + ".lock", os.O_WRONLY | os.O_CREAT | O_NOFOLLOW, 0o644)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            # checked again under the lock: another process may have moved it already
+            current = os.path.getsize(self.filename)
+            if current and current + size > LOGFILE_MAX_BYTES:
+                os.replace(self.filename, self.filename + ".1")
+        finally:
+            os.close(lock)
+
+
+def setup_logging(level, logfile=None, console=False):
+    formatter = LogFormatter(
+        fmt="{asctime} [{process}][{name}][{levelname}] {message}",
+        style="{",
+        remove_base=logger.REMOVE_BASE,
+    )
+    handlers = []
+    if console:
+        handlers.append(logging.StreamHandler(sys.stdout))
+    if logfile:
+        handlers.append(LogFileHandler(logfile))
+    for handler in handlers:
+        handler.setFormatter(formatter)
+        logger.root.addHandler(handler)
+    logger.root.setLevel(level)
+
+
+def read_start_config():
+    """loglevel and logfile of the general config file, read once at the start."""
+    for config_file in filter(os.path.isfile, CONFIG_FILES):
+        args, _ = PARSER.parse_known_args(["@" + config_file])
+        return args.loglevel, args.logfile
+    return None, None
+
+
+def sendHeaders(http, status=200, content_type="text/html"):
     http.send_response(status)
-    http.send_header("Server", "Enigma2 Streamlink")
-    http.send_header("Content-type", type)
+    http.send_header("Server", SERVER_NAME)
+    http.send_header("Content-type", content_type)
     http.end_headers()
 
 
-def sendOfflineMP4(http, send_headers=True):
-    LOGGER.debug("Send Offline clip")
-    if send_headers:
-        sendHeaders(http, type="video/mp4")
+def sendOfflineMP4(http, headers=True, reason="error"):
+    """The offline clip instead of a stream; without headers when the 200 went out already."""
+    LOGGER.debug("Send offline clip")
+    http.result = "offline clip ({0})".format(reason)
+    if headers:
+        sendHeaders(http, content_type="video/mp4")
 
-    http.wfile.write(open("/usr/share/offline.mp4", "rb").read())
+    try:
+        with open(OFFLINE_CLIP, "rb") as f:
+            data = f.read()
+    except OSError as err:
+        LOGGER.error("Offline clip: {0}".format(err))
+        return
+    http.wfile.write(data)
+    http.sent = getattr(http, "sent", 0) + len(data)
 
 
 def stream_to_url(stream):
@@ -224,22 +319,12 @@ def stream_to_url(stream):
 
 
 class ArgumentParser(argparse.ArgumentParser):
-    def __init__(self, *args, **kwargs):
-        self.NESTED_ARGUMENT_GROUPS = {}
-        super().__init__(*args, **kwargs)
+    """Reads streamlink config files; an error is logged instead of ending the daemon."""
 
-    def add_argument_group(
-        self,
-        *args,
-        parent=None,
-        **kwargs,
-    ):
-        group = super().add_argument_group(*args, **kwargs)
-        if parent not in self.NESTED_ARGUMENT_GROUPS:
-            self.NESTED_ARGUMENT_GROUPS[parent] = [group]
-        else:
-            self.NESTED_ARGUMENT_GROUPS[parent].append(group)
-        return group
+    def __init__(self, *args, **kwargs):
+        self.failed = False  # set by error(): argparse then returns all arguments as unknown
+        self.quiet = False  # error() logs nothing (a check before the real parse)
+        super().__init__(*args, **kwargs)
 
     def convert_arg_line_to_args(self, line):
         match = _printable_re.search(line)
@@ -259,44 +344,18 @@ class ArgumentParser(argparse.ArgumentParser):
             yield "--{0}".format(name)
 
     def error(self, message):
-        LOGGER.error(message)
-
-
-class HelpFormatter(argparse.RawDescriptionHelpFormatter):
-    def __init__(self, max_help_position=4, *args, **kwargs):
-        # A smaller indent for args help.
-        kwargs["max_help_position"] = max_help_position
-        argparse.RawDescriptionHelpFormatter.__init__(self, *args, **kwargs)
-
-    def _split_lines(self, text, width):
-        text = dedent(text).strip() + "\n\n"
-        return text.splitlines()
+        self.failed = True
+        if not self.quiet:
+            # without the rejected value: it can be a secret (a header, a token)
+            LOGGER.error(re.sub(r"(invalid [\w ]*?value): .*", r"\1", message))
 
 
 def build_parser():
+    """The streamlink options the daemon takes from the config files and the URLs (no help output)."""
     global PARSER
-    PARSER = ArgumentParser(
-        fromfile_prefix_chars="@",
-        formatter_class=HelpFormatter,
-        add_help=False,
-        usage="%(prog)s [OPTIONS] <URL> [STREAM]",
-        description=dedent("""
-        Streamlink is command-line utility that extracts streams from
-        various services and pipes them into a video player of choice.
-        """),
-        epilog=dedent("""
-        For more in-depth documentation see:
-        https://streamlink.github.io
-        Please report broken plugins or bugs to the issue tracker on Github:
-        https://github.com/streamlink/streamlink/issues
-        """)
-    )
+    PARSER = ArgumentParser(fromfile_prefix_chars="@", add_help=False)
 
     general = PARSER.add_argument_group("General options")
-    general.add_argument(
-        "-h", "--help",
-        action="store_true",
-    )
     general.add_argument(
         "--locale",
         type=str,
@@ -306,7 +365,6 @@ def build_parser():
         "-l", "--loglevel",
         metavar="LEVEL",
         choices=logger.levels,
-        default=DEFAULT_LEVEL,
     )
     general.add_argument(
         "--logfile",
@@ -344,14 +402,14 @@ def build_parser():
         metavar="HTTPS_PROXY",
     )
     http.add_argument(
-        "--http-cookies-file",
-        metavar="FILENAME",
-        action="append",
-    )
-    http.add_argument(
         "--http-cookie",
         metavar="KEY=VALUE",
         type=keyvalue,
+        action="append",
+    )
+    http.add_argument(
+        "--http-cookies-file",
+        metavar="FILENAME",
         action="append",
     )
     http.add_argument(
@@ -569,7 +627,7 @@ def build_parser():
     stream.add_argument(
         "--retry-open",
         metavar="ATTEMPTS",
-        type=num(int, ge=1),
+        type=num(int, ge=1, le=10),
         default=1,
     )
 
@@ -724,7 +782,7 @@ def setupHttpSession(streamlink, args):
 
 
 def setup_plugin_args(pluginname, arguments):
-    """Adds the arguments of one plugin to the argument parser (once)."""
+    """Adds the arguments of one plugin to the argument parser (once); notes its secret ones."""
     if pluginname in PLUGIN_ARGS:
         return
     PLUGIN_ARGS.add(pluginname)
@@ -736,6 +794,10 @@ def setup_plugin_args(pluginname, arguments):
         except argparse.ArgumentError as err:
             # e.g. a sideloaded plugin "http" with an argument "header" (--http-header)
             LOGGER.warning("Plugin {0}: argument {1} not added: {2}".format(pluginname, name, err))
+            continue
+        # not every plugin marks its secrets (twitch-api-header, twitch-access-token-param)
+        if parg.sensitive or _secret_name_re.search(parg.name):
+            SENSITIVE_ARGS.add(name)
 
 
 def setup_all_plugin_args(streamlink):
@@ -755,14 +817,13 @@ def setup_all_plugin_args(streamlink):
             setup_plugin_args(pluginname, pluginclass.arguments)
 
 
-def setup_plugin_options(streamlink, plugin, args, pluginname):
+def setup_plugin_options(plugin, args, pluginname):
+    """The options of the plugin from the parsed arguments (config files and URL)."""
     if not plugin.arguments:
         return Options()
 
     defaults = {}
     values = {}
-    required = {}
-
     for parg in plugin.arguments:
         defaults[parg.dest] = parg.default
 
@@ -772,15 +833,12 @@ def setup_plugin_options(streamlink, plugin, args, pluginname):
         value = getattr(args, parg.namespace_dest(pluginname))
         values[parg.dest] = value
 
-        if parg.required:
-            required[parg.name] = parg
-        # if the value is set, check to see if any of the required arguments are not set
+        # a set argument whose "requires" chain is broken: the plugin cannot use its arguments
         if parg.required or value:
             try:
-                for rparg in plugin.arguments.requires(parg.name):
-                    required[rparg.name] = rparg
+                list(plugin.arguments.requires(parg.name))
             except RuntimeError:
-                PARSER.error(f"{pluginname} plugin has a configuration error and the arguments cannot be parsed")
+                PARSER.error("{0} plugin has a configuration error and the arguments cannot be parsed".format(pluginname))
                 break
 
     options = Options(defaults)
@@ -799,14 +857,46 @@ def setup_config_files(pluginname):
     return config_files
 
 
-def setup_args(arglist, config_files=[], ignore_unknown=False):
+def forbidden_url_args(arglist):
+    """The arguments of a request URL that only a config file may set: (names, dests).
+
+    Anyone in the network can send a request: no file paths or programs. The URL arguments are
+    parsed on their own, so argparse itself resolves every spelling it accepts: abbreviations
+    (--ffmpeg-ffm), short options with the value attached or merged (-lnone, -4lnone).
+    @file tokens (they would read arguments from a file) are removed from arglist.
+    """
+    names = [token for token in arglist if token.startswith("@")]
+    arglist[:] = [token for token in arglist if not token.startswith("@")]
+    dests = []
+    actions = PARSER._option_string_actions
+    PARSER.quiet = True  # the errors are logged by the real parse in setup_args()
+    try:
+        namespace, _ = PARSER.parse_known_args(list(arglist))
+    finally:
+        PARSER.quiet = False
+        PARSER.failed = False
+    for name in URL_FORBIDDEN_ARGS:
+        action = actions.get(name)
+        if action and getattr(namespace, action.dest, action.default) != action.default:
+            names.append(name)
+            dests.append(action.dest)
+    return names, dests
+
+
+def setup_args(arglist, config_files=()):
+    """Parses the config files (first) and the URL arguments; errors are logged, not raised."""
     for config_file in filter(os.path.isfile, config_files):
         arglist.insert(0, "@" + config_file)
 
+    PARSER.failed = False
     args, unknown = PARSER.parse_known_args(arglist)
 
-    if unknown and not ignore_unknown:
-        PARSER.error("unrecognized arguments: {0}".format(' '.join(unknown)))
+    # after an error argparse returns all arguments as unknown: that is no second error
+    if unknown and not PARSER.failed:
+        # only the names: values can be secrets (headers, tokens)
+        names = [u.split("=", 1)[0] for u in unknown if u.startswith("-")]
+        PARSER.error("unrecognized arguments: {0}".format(" ".join(names) or "(values only)"))
+    PARSER.failed = False
 
     return args
 
@@ -820,6 +910,24 @@ def conv_argitems_to_arglist(argitems):
     return arglist
 
 
+def stream_failed(http, err, not_stream_opened, expected=False):
+    """Logs an error; the offline clip only before the stream data started.
+
+    expected: an error of streamlink (plugin, stream) - its message, no traceback.
+    """
+    if expected:
+        LOGGER.error(err)
+    elif logger.root.isEnabledFor(logging.DEBUG):
+        LOGGER.error("Got exception: {0}\n{1}".format(err, traceback.format_exc()))
+    else:
+        LOGGER.error("Got exception: {0!r}".format(err))
+    if not_stream_opened:
+        # not after the 200 headers: it would land in the middle of the TS data
+        sendOfflineMP4(http, reason=type(err).__name__)
+    else:
+        http.result += ", " + type(err).__name__
+
+
 def alt_stream_names(streams, stream_name):
     """<name>_alt, <name>_alt2, ...: further streams of the same name and type, in number order."""
     if stream_name in STREAM_SYNONYMS or re.search(r"_alt\d*$", stream_name):
@@ -830,12 +938,9 @@ def alt_stream_names(streams, stream_name):
 
 
 def Stream(streamlink, http, url, argstr, quality):
-    global PARSER, _loglevel
-
     fd = None
     not_stream_opened = True
     try:
-        # the plugin of the URL first: its config file and its arguments
         pluginname, pluginclass, resolved_url = streamlink.resolve_url(url)
         # a plugin that came after the start (sideloaded)
         setup_plugin_args(pluginname, pluginclass.arguments)
@@ -844,31 +949,35 @@ def Stream(streamlink, http, url, argstr, quality):
             arglist = argsplit(" -{}".format(argstr[0])) if argstr else []
         except ValueError as err:  # e.g. an open quote
             LOGGER.error("Options of the URL: {0}".format(err))
-            return sendOfflineMP4(http, send_headers=not_stream_opened)
-        args = setup_args(arglist, config_files=setup_config_files(pluginname), ignore_unknown=False)
-        _loglevel = args.loglevel
-        logger.root.setLevel(_loglevel)
+            return sendOfflineMP4(http, reason="bad options")
+        forbidden, forbidden_dests = forbidden_url_args(arglist)
+        config_files = setup_config_files(pluginname)
+        args = setup_args(arglist, config_files=config_files)
+        if forbidden:
+            # the values of the config files (or the defaults) instead of the ones of the URL
+            LOGGER.warning("Option ignored in the URL (config file only): {0}".format(", ".join(forbidden)))
+            config_args = setup_args([], config_files=config_files)
+            for dest in forbidden_dests:
+                setattr(args, dest, getattr(config_args, dest))
+        # --loglevel of a config file, unless manualstart set one
+        if args.loglevel and not LOGLEVEL_CLI:
+            logger.root.setLevel(args.loglevel)
         setupHttpSession(streamlink, args)
         setupTransportOpts(streamlink, args)
 
-        if LOGLEVEL in ["trace", "debug"]:
-            logger.root.setLevel(LOGLEVEL)
+        # q=<quality>/ of the URL, else --default-stream of the config files / URL options, else best
+        if not quality:
+            quality = ",".join(args.default_stream) if args.default_stream else "best"
 
-        if pluginname == "youtube":
-            # YouTube refuses the default streamlink User-Agent (UNPLAYABLE / consent page)
-            streamlink.set_option("http-headers", {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"})
-
-        # the plugin is created with its options (config files and URL): set later, they were lost
-        options = setup_plugin_options(streamlink, pluginclass, args, pluginname)
-        log_current_arguments(streamlink, args, url, quality)
+        options = setup_plugin_options(pluginclass, args, pluginname)
+        log_current_arguments(args, url, quality)
         plugin = pluginclass(streamlink, resolved_url, options)
 
         LOGGER.info("Found matching plugin {0} for URL {1}".format(pluginname, url))
         streams = plugin.streams(stream_types=args.stream_types, sorting_excludes=args.stream_sorting_excludes)
-
         if not streams:
             LOGGER.error("No playable streams found on this URL: {0}".format(url))
-            return sendOfflineMP4(http, send_headers=not_stream_opened)
+            return sendOfflineMP4(http, reason="no streams")
 
         LOGGER.info("Available streams: {0}".format(format_valid_streams(plugin, streams)))
         stream_name = None
@@ -881,17 +990,14 @@ def Stream(streamlink, http, url, argstr, quality):
             fallback = next((s for s in ("best", "best-unfiltered") if s in streams), None)
             if not fallback:
                 LOGGER.error("The specified stream(s) '{0}' could not be found".format(quality))
-                return sendOfflineMP4(http, send_headers=not_stream_opened)
+                return sendOfflineMP4(http, reason="quality not found")
             stream_name = resolve_stream_name(streams, fallback)
             LOGGER.info("The specified stream(s) '{0}' could not be found, using '{1}' stream".format(quality, stream_name))
 
-        if args.http_add_audio:
-            http_add_audio = HTTPStream(streamlink, args.http_add_audio)
-        else:
-            http_add_audio = False
+        http_add_audio = HTTPStream(streamlink, args.http_add_audio) if args.http_add_audio else None
         prebuffer = None
         stream_names = [stream_name, *alt_stream_names(streams, stream_name)]
-        for stream_name in stream_names:
+        for stream_name in stream_names:  # the name of the stream that opens stays for the result line
             stream = streams[stream_name]
             stream_type = type(stream).shortname()
 
@@ -899,138 +1005,220 @@ def Stream(streamlink, http, url, argstr, quality):
                 stream = MuxedStream(streamlink, stream, http_add_audio)
                 stream_type = "muxed-stream"
 
-            # forece passthrough for YT hls
-            player_passthrough = True if stream_type in ("hls") and plugin.module in ("youtube") else False
+            # force passthrough for YouTube HLS
+            player_passthrough = stream_type == "hls" and plugin.module == "youtube"
 
             LOGGER.info("Opening stream: {0} ({1})".format(stream_name, stream_type))
             if stream_type in args.player_passthrough or player_passthrough:
-                LOGGER.debug("301 Passthrough - URL: {0}".format(stream_to_url(stream)))
-                http.send_response(301)
-                http.send_header("Location", stream_to_url(stream))
-                return http.end_headers()
+                target = stream_to_url(stream)
+                if target:
+                    # the full URL is signed (YouTube): only the host unless debug
+                    http.result = "301 redirect ({0}) to {1}".format(stream_type, urlparse(target).hostname)
+                    LOGGER.debug("301 Passthrough - URL: {0}".format(target))
+                    http.send_response(301)
+                    http.send_header("Location", target)
+                    return http.end_headers()
+                LOGGER.info("No URL for passthrough of {0}, streaming it".format(stream_type))
 
-            fd, prebuffer = test_stream(plugin, args, stream)
+            fd, prebuffer = test_stream(args, stream)
             if prebuffer:
                 break
 
         if not prebuffer:
-            raise StreamError("Could not open stream {0}, tried {1} times, exiting", stream, args.retry_open)
+            raise StreamError("Could not open stream {0} ({1} tries per stream)".format(
+                ", ".join(stream_names), args.retry_open))
 
         LOGGER.debug("Writing stream to player")
         not_stream_opened = False
+        http.result = "stream {0} ({1})".format(stream_name, stream_type)
         sendHeaders(http)
         http.wfile.write(prebuffer)
-        shutil.copyfileobj(fd, http.wfile)
+        http.sent += len(prebuffer)
+        while True:
+            data = fd.read(COPY_BUFSIZE)
+            if not data:
+                break
+            http.wfile.write(data)
+            http.sent += len(data)
+        http.result += ", ended"
     except NoPluginError:
         LOGGER.error("No plugin can handle URL: {0}".format(url))
-        sendOfflineMP4(http, send_headers=not_stream_opened)
-    except (PluginError, FatalPluginError, StreamError, NoStreamsError) as err:
-        LOGGER.error(err)
-        sendOfflineMP4(http, send_headers=not_stream_opened)
-    except socket.error as err:
-        if err.errno != errno.EPIPE:
-            # Not a broken pipe
-            raise
+        sendOfflineMP4(http, headers=not_stream_opened, reason="no plugin")
+    except (PluginError, StreamError, NoStreamsError) as err:
+        stream_failed(http, err, not_stream_opened, expected=True)
+    except OSError as err:
+        if err.errno in (errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED):
+            # player disconnected (zap, stop): broken pipe, connection reset or aborted
+            LOGGER.info("Detected player disconnect")
+            http.result += ", player disconnected"
         else:
-            # player disconnected
-            LOGGER.info('Detected player disconnect')
+            # e.g. "Read timeout" of the stream buffer while streaming
+            stream_failed(http, err, not_stream_opened)
     except Exception as err:
-        if not_stream_opened and LOGLEVEL not in ("debug", "trace"):
-            LOGGER.error("Got exception: {0}".format(err))
-        else:
-            LOGGER.error("Got exception: {0}\n{1}".format(err, traceback.format_exc().splitlines()))
-
-        sendOfflineMP4(http, send_headers=not_stream_opened)
+        stream_failed(http, err, not_stream_opened)
     except KeyboardInterrupt:
-        pass
+        http.result += ", stopped"
     finally:
         if fd:
-            LOGGER.info("Stream ended")
             fd.close()
-            LOGGER.info("Closing currently open stream...")
+
+
+class NoFileAdapter(BaseAdapter):
+    """Refuses file:// URLs: a request from the network must not read the files of the box."""
+
+    def send(self, request, *args, **kwargs):
+        raise InvalidSchema("file:// URLs are not allowed: {0}".format(request.url))
+
+    def close(self):
+        pass
 
 
 class Streamlink2(Streamlink):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # streamlink mounts a file:// adapter: no local files for requests from the network
+        self.http.mount("file://", NoFileAdapter())
         # streamlink >= 6 no longer calls load_builtin_plugins(): add the user plugins here
         if os.path.isdir(PLUGINS_DIR):
             self.plugins.load_path(PLUGINS_DIR)
 
 
 class StreamHandler(BaseHTTPRequestHandler):
+    # a connection is dropped when a read of its request line or headers waits longer: an idle
+    # connection holds a forked child, and at max_children (40) the server stops taking requests
+    timeout = REQUEST_TIMEOUT
 
-    def do_HEAD(s):
-        sendHeaders(s)
+    def do_HEAD(self):
+        sendHeaders(self)
 
-    def do_GET(s):
-        url = unquote(s.path[1:])
-        quality = "best"
-
-        if url.startswith("q=") and url.index("/") > 0:
-            i = url.index("/")
-            quality = url[2:i]
-            quality = quality.replace(" ", "")
-            url = url[i + 1:]
-        url = url.split(' -', 1)
-        LOGGER.trace("Processing URL: {0}".format(url[0].strip()))
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            streamlink = Streamlink2()
-
-        return Stream(streamlink, s, url[0].strip(), url[1:2], quality)
-
-    def finish(self, *args, **kw):
+    def do_GET(self):
+        # the request is there: no timeout while streaming (the player may pause); keepalive
+        # probes end the child when the player vanished without closing the connection
+        self.connection.settimeout(None)
+        set_keepalive(self.connection)
+        self.result = "unknown"
+        self.sent = 0
+        started = time.monotonic()
         try:
-            if not self.wfile.closed:
-                self.wfile.flush()
-                self.wfile.close()
-        except socket.error:
-            pass
-        self.rfile.close()
+            raw = unquote(self.path[1:])
+            # only the cleaned URL goes on (log, streamlink): a newline would forge lines in the log
+            url = _control_re.sub("", raw)
+            if url != raw:
+                # control characters are no part of a valid URL: refused
+                LOGGER.error("Request from {0}: control characters in the URL".format(self.client_address[0]))
+                return sendOfflineMP4(self, reason="bad URL")
+
+            quality = None  # Stream(): --default-stream, else best
+            if url.startswith("q=") and "/" in url:
+                i = url.index("/")
+                quality = url[2:i].replace(" ", "")
+                url = url[i + 1:]
+            url = url.split(" -", 1)
+            # the options of the URL only with debug (log_current_arguments, secrets masked)
+            LOGGER.info("Request from {0}: {1} (quality {2}{3})".format(
+                self.client_address[0], url[0].strip(), quality or "default", ", with options" if url[1:2] else ""))
+            return Stream(new_session(), self, url[0].strip(), url[1:2], quality)
+        except Exception as err:
+            self.result = "error {0!r}".format(err)
+            raise
+        finally:
+            LOGGER.info("Request done after {0:.1f} s, {1} sent: {2}".format(
+                time.monotonic() - started, format_size(self.sent), self.result))
 
     def handle(self):
         try:
             BaseHTTPRequestHandler.handle(self)
-        except socket.error:
+        except OSError:
             pass
 
-    if LOGLEVEL not in ("trace",):
-        def log_message(self, format, *args):
-            return
+    def log_message(self, format, *args):  # noqa: A002 - the signature of BaseHTTPRequestHandler
+        # the HTTP access line of BaseHTTPRequestHandler (stderr) with trace only, into the log
+        LOGGER.trace("{0} - {1}".format(self.address_string(), format % args))
+
+
+def set_keepalive(sock, idle=60, interval=10, count=6):
+    """TCP keepalive: a player gone without a FIN or RST (power off, network lost) ends the
+    stream after idle + interval * count seconds instead of a child that blocks for ever."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, value in (("TCP_KEEPIDLE", idle), ("TCP_KEEPINTVL", interval), ("TCP_KEEPCNT", count)):
+            if hasattr(socket, name):
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+    except OSError as err:
+        LOGGER.debug("TCP keepalive: {0}".format(err))
+
+
+def new_session():
+    """The streamlink session of a request.
+
+    Forked child: the session of the start (built once, with all plugins on the images: 0.1-0.5 s
+    per zap saved); the child has its own copy, its options stay in this request. The sideloaded
+    plugins are loaded again, so a plugin put into PLUGINS_DIR works without a restart (as before).
+    Without fork (threads, tests on Windows): a session of its own per request.
+    """
+    if SESSION is not None and hasattr(os, "fork"):
+        if os.path.isdir(PLUGINS_DIR):
+            SESSION.plugins.load_path(PLUGINS_DIR)
+        return SESSION
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return Streamlink2()
 
 
 class ThreadedHTTPServer(ForkingMixIn, HTTPServer):
-    """Handle requests in a separate thread."""
+    """Handles every request in a forked child process."""
+    # a stop/restart must not wait for running streams
+    block_on_close = False
+
+    def finish_request(self, request, client_address):
+        # in the child: close the inherited listen socket, so a restarted daemon can bind
+        # the port again while this stream still runs
+        if os.getpid() != self.server_pid:
+            self.socket.close()
+        super().finish_request(request, client_address)
+
+    def server_activate(self):
+        self.server_pid = os.getpid()
+        super().server_activate()
+
+    def handle_error(self, request, client_address):
+        # the default prints the traceback to stderr: /dev/null for the daemon
+        LOGGER.exception("Error in the request from {0}".format(client_address[0]))
 
 
-def start():
-    def setup_logging(stream=sys.stdout, level="info"):
-        fmt = ("[{asctime},{msecs:0.0f}]" if level == "trace" else "") + "[{name}][{levelname}] {message}"
-        logger.basicConfig(stream=stream, level=level, format=fmt, style="{", datefmt="%H:%M:%S")
-
-    global LOGGER, PARSER
-    setup_logging(level=LOGLEVEL)
+def start(console=False):
+    global PARSER, LOGLEVEL, SESSION
     PARSER = build_parser()
+    # loglevel= / logfile= of the config file: the init script passes no arguments
+    cfg_level, cfg_logfile = read_start_config()
+    LOGLEVEL = LOGLEVEL_CLI or cfg_level or DEFAULT_LEVEL
+    if cfg_logfile and cfg_logfile.lower() == "none":
+        logfile = None
+    else:
+        # manualstart: the console, and a file only when the config names one
+        logfile = cfg_logfile or (None if console else LOGFILE)
+    setup_logging(LOGLEVEL, logfile, console)
 
-    httpd = ThreadedHTTPServer(("", PORT_NUMBER), StreamHandler)
-    LOGGER.info(" {0} Server ({1}) started".format(time.asctime(), __version__))
-    LOGGER.debug("Host:           {0}".format(hostname()))
-    LOGGER.debug("Port:           {0}".format(PORT_NUMBER))
+    # the options of all plugins, before a request reads a config file (it may hold any of them)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        SESSION = Streamlink2()
+    setup_all_plugin_args(SESSION)
+
+    try:
+        httpd = ThreadedHTTPServer(("", PORT_NUMBER), StreamHandler)
+    except OSError as err:
+        # e.g. the port is in use: as a daemon stderr is /dev/null, so into the log
+        LOGGER.critical("Server {0} cannot listen on port {1}: {2}".format(__version__, PORT_NUMBER, err))
+        raise SystemExit(1) from err
+    LOGGER.info("Server {0} started, port {1}, log level {2}, log file {3}".format(
+        __version__, PORT_NUMBER, LOGLEVEL, logfile or "-"))
+    LOGGER.debug("Host:           {0}".format(platform.node()))
     LOGGER.debug("OS:             {0}".format(platform.platform()))
     LOGGER.debug("Python:         {0}".format(platform.python_version()))
     LOGGER.info(" Streamlink:     {0}".format(streamlink_version))
-    LOGGER.debug("youtube-dl:     {0}".format(ytdl_version))
-    LOGGER.debug("optparser:      {0}".format(__optparserversion__))
     LOGGER.debug("Requests({0}), Socks({1}), Websocket({2})".format(requests_version, socks_version, websocket_version))
 
-    # the options of all plugins: a general config file may hold any of them
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        streamlink = Streamlink2()
-    setup_all_plugin_args(streamlink)
-    del streamlink
     signal.signal(signal.SIGTSTP, signal.default_int_handler)
     signal.signal(signal.SIGQUIT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -1038,17 +1226,16 @@ def start():
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
+        # a second signal must not interrupt the shutdown
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGTSTP, signal.SIGQUIT):
+            signal.signal(sig, signal.SIG_IGN)
         LOGGER.info("Interrupted! Exiting...")
     httpd.server_close()
-    LOGGER.info("{0} Server stopped - Host: {1}, Port: {2}".format(time.asctime(), hostname(), PORT_NUMBER))
+    LOGGER.info("Server stopped - Host: {0}, Port: {1}".format(platform.node(), PORT_NUMBER))
 
 
 class Daemon:
-    """
-    A generic daemon class.
-
-    Usage: subclass the Daemon class and override the run() method
-    """
+    """Start/stop of the daemon process with its pidfile (as the init script calls it)."""
 
     def __init__(self, pidfile, stdin="/dev/null", stdout="/dev/null", stderr="/dev/null"):
         self.stdin = stdin
@@ -1057,117 +1244,128 @@ class Daemon:
         self.pidfile = pidfile
 
     def daemonize(self):
-        """
-        do the UNIX double-fork magic, see Stevens' "Advanced
-        Programming in the UNIX Environment" for details (ISBN 0201563177)
-        http://www.erlenstar.demon.co.uk/unix/faq_2.html#SEC16
-        """
+        """The UNIX double fork, see Stevens: "Advanced Programming in the UNIX Environment"."""
         try:
-            pid = os.fork()
-            if pid > 0:
-                # exit first parent
-                sys.exit(0)
-        except OSError as e:
-            sys.stderr.write("fork #1 failed: %d (%s)\n" % (e.errno, e.strerror))
+            if os.fork() > 0:
+                os._exit(0)  # first parent: no atexit, no flush of the inherited buffers
+        except OSError as err:
+            sys.stderr.write("fork #1 failed: {0} ({1})\n".format(err.errno, err.strerror))
             sys.exit(1)
 
-        # decouple from parent environment
+        # decouple from the parent environment
         os.chdir("/")
         os.setsid()
-        os.umask(0)
+        os.umask(0o022)
 
-        # do second fork
         try:
-            pid = os.fork()
-            if pid > 0:
-                # exit from second parent
-                sys.exit(0)
-        except OSError as e:
-            sys.stderr.write("fork #2 failed: %d (%s)\n" % (e.errno, e.strerror))
+            if os.fork() > 0:
+                os._exit(0)  # second parent
+        except OSError as err:
+            sys.stderr.write("fork #2 failed: {0} ({1})\n".format(err.errno, err.strerror))
             sys.exit(1)
 
-        # redirect standard file descriptors
+        # redirect the standard file descriptors
         sys.stdout.flush()
         sys.stderr.flush()
-        si = open(self.stdin, "r")
-        so = open(self.stdout, "a+")
-        se = open(self.stderr, "a+")
-        os.dup2(si.fileno(), sys.stdin.fileno())
-        os.dup2(so.fileno(), sys.stdout.fileno())
-        os.dup2(se.fileno(), sys.stderr.fileno())
+        for name, mode, std in ((self.stdin, os.O_RDONLY, sys.stdin),
+                                (self.stdout, os.O_WRONLY | os.O_APPEND | os.O_CREAT, sys.stdout),
+                                (self.stderr, os.O_WRONLY | os.O_APPEND | os.O_CREAT, sys.stderr)):
+            fd = os.open(name, mode, 0o644)
+            os.dup2(fd, std.fileno())
+            os.close(fd)
 
-        # write pidfile
+        self.writepid()
+
+    def writepid(self):
         atexit.register(self.delpid)
-        pid = str(os.getpid())
-        open(self.pidfile, "w+").write("%s\n" % pid)
+        with open(self.pidfile, "w") as pf:
+            pf.write("{0}\n".format(os.getpid()))
 
     def delpid(self):
-        os.remove(self.pidfile)
+        # only our own pidfile (not the one of a daemon started after us)
+        if self.readpid() == os.getpid():
+            try:
+                os.remove(self.pidfile)
+            except OSError:
+                pass
+
+    def readpid(self):
+        """The pid of the pidfile, None without a (valid) pidfile."""
+        try:
+            with open(self.pidfile) as pf:
+                return int(pf.read().strip())
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def running(pid):
+        """True when pid is a running streamlinksrv: after a crash the pid may belong to another process."""
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        try:
+            with open("/proc/{0}/cmdline".format(pid), "rb") as f:
+                cmdline = f.read().split(b"\0")
+        except OSError:
+            return True  # no /proc: trust the pid
+        # a Python running the script (python3 /usr/sbin/streamlinksrv start), not e.g. an editor
+        # (also a renamed copy such as streamlinksrv.py: a false "not running" would start a second daemon)
+        return (os.path.basename(cmdline[0]).startswith(b"python")
+                and any(b"streamlinksrv" in os.path.basename(arg) for arg in cmdline[1:]))
 
     def start(self):
-        """
-        Start the daemon
-        """
-        # Check for a pidfile to see if the daemon already runs
-        try:
-            pf = open(self.pidfile, "r")
-            pid = int(pf.read().strip())
-            pf.close()
-        except IOError:
-            pid = None
-
-        if pid:
-            message = "pidfile %s already exist. Daemon already running?\n"
-            sys.stderr.write(message % self.pidfile)
+        pid = self.readpid()
+        if pid and self.running(pid):
+            sys.stderr.write("Daemon already running (pid {0}, pidfile {1})\n".format(pid, self.pidfile))
             sys.exit(1)
+        if os.path.exists(self.pidfile):
+            # stale pidfile, e.g. after a power cut
+            os.remove(self.pidfile)
 
-        # Start the daemon
         self.daemonize()
         self.run()
 
-    def stop(self):
-        """
-        Stop the daemon
-        """
-        # Get the pid from the pidfile
-        try:
-            pf = open(self.pidfile, "r")
-            pid = int(pf.read().strip())
-            pf.close()
-        except IOError:
-            pid = None
-
+    def stop(self, timeout=STOP_TIMEOUT):
+        """SIGTERM once (a second one would interrupt the shutdown), SIGKILL after timeout seconds."""
+        pid = self.readpid()
         if not pid:
-            message = "pidfile %s does not exist. Daemon not running?\n"
-            sys.stderr.write(message % self.pidfile)
+            sys.stderr.write("pidfile {0} does not exist. Daemon not running?\n".format(self.pidfile))
             return  # not an error in a restart
 
-        # Try killing the daemon process
-        try:
-            while 1:
+        if not self.running(pid):
+            sys.stderr.write("Daemon (pid {0}) not running, stale pidfile removed\n".format(pid))
+        else:
+            try:
                 os.kill(pid, signal.SIGTERM)
-                time.sleep(0.1)
-        except OSError as err:
-            err = str(err)
-            if err.find("No such process") > 0:
-                if os.path.exists(self.pidfile):
-                    os.remove(self.pidfile)
-            else:
-                print(str(err))
+                deadline = time.monotonic() + timeout
+                killed = False
+                while self.running(pid):
+                    if time.monotonic() > deadline:
+                        if killed:
+                            sys.stderr.write("Daemon (pid {0}) still there after SIGKILL\n".format(pid))
+                            sys.exit(1)
+                        sys.stderr.write("Daemon (pid {0}) did not stop, killing it\n".format(pid))
+                        os.kill(pid, signal.SIGKILL)
+                        killed = True
+                        deadline = time.monotonic() + KILL_TIMEOUT
+                    time.sleep(0.1)
+            except ProcessLookupError:
+                pass
+            except OSError as err:
+                sys.stderr.write("Stopping the daemon (pid {0}): {1}\n".format(pid, err))
                 sys.exit(1)
+        if os.path.exists(self.pidfile):
+            os.remove(self.pidfile)
 
     def restart(self):
-        """
-        Restart the daemon
-        """
         self.stop()
         self.start()
 
     def run(self):
-        """
-        You should override this method when you subclass Daemon. It will be called after the process has been
-        daemonized by start() or restart().
-        """
+        """Overridden: the work of the daemon after start() / restart()."""
 
 
 class StreamlinkDaemon(Daemon):
@@ -1175,25 +1373,33 @@ class StreamlinkDaemon(Daemon):
         start()
 
 
+USAGE = """usage: {0} start|stop|restart|manualstart [LEVEL]
+  manualstart  stops a running daemon and runs in the console
+  LEVEL        log level of manualstart: {1}
+"""
+
 if __name__ == "__main__":
-    daemon = StreamlinkDaemon("/var/run/streamlink.pid")
-    if len(sys.argv) >= 2:
-        if "start" == sys.argv[1]:
-            daemon.start()
-        elif "stop" == sys.argv[1]:
-            daemon.stop()
-        elif "restart" == sys.argv[1]:
-            daemon.restart()
-        elif "manualstart" == sys.argv[1]:
-            daemon.stop()
-            if len(sys.argv) > 2 and sys.argv[2] in ("debug", "trace"):
-                _loglevel = LOGLEVEL = sys.argv[2]
-            start()
-        else:
-            print("Unknown command")
-            sys.exit(2)
-        sys.exit(0)
+    command = sys.argv[1] if len(sys.argv) > 1 else None
+    daemon = StreamlinkDaemon(PIDFILE)
+    if command == "start":
+        daemon.start()
+    elif command == "stop":
+        daemon.stop()
+    elif command == "restart":
+        daemon.restart()
+    elif command == "manualstart":
+        if len(sys.argv) > 2:
+            if sys.argv[2] not in logger.levels:
+                sys.stderr.write(USAGE.format(sys.argv[0], ", ".join(logger.levels)))
+                sys.exit(2)
+            LOGLEVEL_CLI = sys.argv[2]
+        daemon.stop()
+        # a later "stop" / init script stops the manual instance as well
+        daemon.writepid()
+        start(console=True)
     else:
-        print("usage: %s start|stop|restart|manualstart" % sys.argv[0])
-        print("		  manualstart include a stop")
+        if command:
+            sys.stderr.write("Unknown command: {0}\n".format(command))
+        sys.stderr.write(USAGE.format(sys.argv[0], ", ".join(logger.levels)))
         sys.exit(2)
+    sys.exit(0)
