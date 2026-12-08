@@ -1,0 +1,91 @@
+name: SonarCloud
+
+# CI-based analysis on SonarCloud (sonarcloud.io, free for public
+# repositories), as in gstplayer2, exteplayer3 and ServiceApp. The daemon has
+# no .py extension: it is copied to streamlinksrv.py (same lines) for the scan,
+# so Automatic Analysis must stay off (it would find no Python source).
+# Setup:
+#   1. sonarcloud.io: import the repository, Administration -> Analysis
+#      Method: Automatic Analysis off
+#   2. GitHub repository settings:
+#        secret   SONAR_TOKEN          token of the SonarCloud account
+#        variable SONAR_ORGANIZATION   key of the organization
+#        variable SONAR_PROJECT_KEY    key of the project
+# Without them the analysis is skipped with a notice and the run stays
+# green. Pull requests from forks get no secrets from GitHub, so for them
+# the analysis is skipped as well. Every pushed branch is analysed (a fork
+# with the settings sees its feature branches before the pull request).
+
+on:
+  push:
+  pull_request:
+    branches: [streamlinksrv]
+  workflow_dispatch:
+
+concurrency:
+  group: sonarcloud-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Settings check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+    - name: SONAR_TOKEN, SONAR_ORGANIZATION and SONAR_PROJECT_KEY set?
+      id: check
+      env:
+        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
+        SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+      run: |
+        missing=""
+        [ -n "$SONAR_TOKEN" ] || missing="$missing secret SONAR_TOKEN,"
+        [ -n "$SONAR_ORGANIZATION" ] || missing="$missing variable SONAR_ORGANIZATION,"
+        [ -n "$SONAR_PROJECT_KEY" ] || missing="$missing variable SONAR_PROJECT_KEY,"
+        if [ -z "$missing" ]; then
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+        else
+          missing=${missing%,}
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+          echo "::notice title=SonarCloud analysis skipped::Not set (or not available to this event):$missing"
+          echo "SonarCloud analysis skipped, not set:$missing" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+  analysis:
+    name: Analyse
+    needs: check
+    if: needs.check.outputs.enabled == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        # full history: blame data and detection of new code
+        fetch-depth: 0
+
+    # the extensionless daemon as a Python file, committed only in the runner (never
+    # pushed): an untracked file counts as unchanged on a branch, its issues would be hidden
+    - name: Daemon as streamlinksrv.py
+      run: |
+        cp streamlinksrv streamlinksrv.py
+        git add streamlinksrv.py
+        git -c user.name="github-actions[bot]" \
+            -c user.email="41898299+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "streamlinksrv as streamlinksrv.py for the scan"
+
+    - name: SonarCloud scan
+      uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+      env:
+        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      with:
+        args: >
+          --define sonar.organization=${{ vars.SONAR_ORGANIZATION }}
+          --define sonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}

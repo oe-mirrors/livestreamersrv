@@ -1,0 +1,69 @@
+name: Ruff
+
+# Lint of the daemon (streamlinksrv, a Python file without extension) and
+# of the CI test script (.github/ci), as in gstplayer2 and E2iPlayer:
+#   - gate: ruff check with the [tool.ruff] settings of pyproject.toml
+#     (E, F, W; long lines allowed) - fails the run
+#   - advisory: the bug-focused rules of E2iPlayer's bug scan (bugbear,
+#     pylint errors, ...) and pyflakes scope analysis - never fails, the
+#     findings go to the job summary and appear as annotations
+
+on:
+  push:
+    paths:
+      - 'streamlinksrv'
+      - '.github/ci/**.py'
+      - 'pyproject.toml'
+      - '.github/workflows/ruff.yml'
+      - '.github/workflows/requirements-lint.txt'
+  pull_request:
+    paths:
+      - 'streamlinksrv'
+      - '.github/ci/**.py'
+      - 'pyproject.toml'
+      - '.github/workflows/ruff.yml'
+      - '.github/workflows/requirements-lint.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ruff-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: ruff check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.13'
+
+    # wheels only (no setup script runs), every file checked against its hash
+    - name: Install tools
+      run: "python -m pip install --only-binary :all: --require-hashes -r .github/workflows/requirements-lint.txt"
+
+    # the daemon is named explicitly: ruff skips files without .py when it searches a folder
+    - name: Ruff (gate)
+      run: ruff check --output-format=github streamlinksrv .github/ci
+
+    - name: Bug-focused rules and pyflakes (advisory)
+      if: ${{ !cancelled() }}
+      run: |
+        SEL='B006,B008,B012,B014,B015,B017,B018,B023,B033,B034,PLE,PLW0127,PLW0128,PLW0129,PLW0133,PLW0602,PLW0711,PLW1501,PLW3301,RUF018,SIM222,SIM223'
+        {
+          echo '## Ruff bug-focused rules (advisory)'
+          echo '```'
+          ruff check streamlinksrv .github/ci --exit-zero --output-format=concise --select "$SEL"
+          echo '```'
+          echo '## Pyflakes (advisory)'
+          echo '```'
+          python -m pyflakes streamlinksrv .github/ci || true
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        ruff check streamlinksrv .github/ci --exit-zero --output-format=github --select "$SEL"

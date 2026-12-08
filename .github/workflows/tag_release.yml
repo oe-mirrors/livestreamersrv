@@ -1,0 +1,93 @@
+name: Create Tag and Release on Version Change
+
+# As in E2iPlayer, ServiceApp and gstplayer2: when __version__ of the daemon
+# (streamlinksrv) changes on the streamlinksrv branch, the tag v<version> and
+# a GitHub release with the commits since the previous tag are created; the
+# version badge of the README shows the latest tag.
+# Nothing happens when the tag exists already.
+# By hand: Actions tab -> "Create Tag and Release on Version Change".
+
+on:
+  push:
+    paths:
+      - streamlinksrv
+    branches:
+      - streamlinksrv
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
+
+jobs:
+  tag_and_release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Read the version
+        id: get_version
+        run: |
+          VERSION=$(sed -n 's/^__version__ = "\([0-9.]*\)"$/\1/p' streamlinksrv | head -n 1)
+          if [ -z "$VERSION" ]; then
+            echo "::error file=streamlinksrv::no version (__version__ = \"<x.y.z>\")"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "streamlinksrv version: $VERSION"
+
+      - name: Check if tag already exists
+        id: check_tag
+        run: |
+          # exact ref, no pattern: the dots of the version must not match any character
+          if git ls-remote --exit-code --tags origin "refs/tags/v${{ steps.get_version.outputs.version }}" >/dev/null; then
+            echo "Tag v${{ steps.get_version.outputs.version }} already exists."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create and push tag
+        if: steps.check_tag.outputs.skip != 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
+          git tag "v${{ steps.get_version.outputs.version }}"
+          git push origin "v${{ steps.get_version.outputs.version }}"
+
+      - name: Generate changelog
+        id: changelog
+        if: steps.check_tag.outputs.skip != 'true'
+        run: |
+          LAST_TAG=$(git describe --tags --abbrev=0 --exclude "v${{ steps.get_version.outputs.version }}" 2>/dev/null || echo "")
+          if [ -z "$LAST_TAG" ]; then
+            echo "No previous tag found, showing the last 30 commits."
+            CHANGELOG=$(git log --pretty=format:"- %s (%h)" --no-merges -n 30)
+          else
+            echo "Previous tag: $LAST_TAG"
+            CHANGELOG=$(git log "$LAST_TAG"..HEAD --pretty=format:"- %s (%h)" --no-merges)
+          fi
+          {
+            echo "changelog<<EOF_CHANGELOG"
+            echo "$CHANGELOG"
+            echo "EOF_CHANGELOG"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        if: steps.check_tag.outputs.skip != 'true'
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: v${{ steps.get_version.outputs.version }}
+          name: streamlinksrv ${{ steps.get_version.outputs.version }}
+          body: |
+            ## Changes in this release
+            ${{ steps.changelog.outputs.changelog }}
+
+            The images build the daemon from this repository; see the README for
+            the URL syntax and the config files.

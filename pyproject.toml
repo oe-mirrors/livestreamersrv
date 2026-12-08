@@ -1,0 +1,10 @@
+[tool.ruff]
+# the daemon (Python 3 of the images) and the CI test script
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+# same gate as E2iPlayer, ServiceApp and gstplayer2: pycodestyle errors/warnings + pyflakes
+select = ["E", "F", "W"]
+# E501 long lines (option help texts, log lines)
+ignore = ["E501"]
