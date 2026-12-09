@@ -149,7 +149,7 @@ In a service reference `:` is written `%3a` and a space `%20`:
 | `/home/root/.config/streamlink/config` | all channels (the first of these two that exists) |
 | `/home/root/.config/.streamlinkrc` | all channels, old name |
 | `/home/root/.config/streamlink/config.<plugin>` | only the channels of that plugin, e.g. `config.twitch` |
-| `/home/root/.config/streamlink/plugins/` | own or newer plugins (sideloaded) |
+| `/home/root/.config/streamlink/plugins/` | own or newer plugins (sideloaded); a newer version of a built-in plugin replaces it, new arguments included, without a restart |
 
 The format is the one of streamlink: one option per line, without the leading
 `--`. A comment is a line of its own: text after a value belongs to the value
@@ -219,6 +219,8 @@ access lines.
 | `No playable streams found` | the channel is offline, geo-blocked or the plugin is outdated (update `python3-streamlink` or put a newer plugin into `plugins/`) |
 | `The specified stream(s) ... could not be found, using ...` | the `q=` quality does not exist on this channel, `best` is played |
 | `Option ignored in the URL (config file only)` | a file, program or resource option in the URL: the stream plays with the value of the config files, see [Security](#-security) |
+| `Options of the URL ignored, ...: only the config files count` | an option in the URL with a wrong or missing value: all options of that URL are ignored, the channel plays with the config files |
+| `Config file ...: ... (the lines after it are not read)` | a wrong line in the general config file, found at the start |
 | `Detected player disconnect` | normal: zap or stop on the receiver |
 | `Could not open stream ..., tried N times` | the stream did not deliver data; `retry-open=3` in the config tries more often |
 | `unrecognized arguments: ...` / `invalid choice` | a wrong line in a config file: the lines after it are not read |
@@ -265,7 +267,7 @@ Locally: `pip install streamlink` and `python .github/ci/test_streamlinksrv.py`
 
 | Version | Changes |
 |---|---|
-| 1.8.7 | streamlink 8: plugin options with lazy plugin loading, sideloaded plugins; options removed in streamlink 7 mapped, new ones (`stream-segmented-*`, `http-cookies-file`, `ffmpeg-*`); `file://` refused, file options of URLs ignored; connection reset counts as player disconnect; log file with times and one result line per request; options always parsed (without a config file there were no streams); `--default-stream`; no offline clip in the middle of a running stream; restart while streaming; pidfile checks; options of all plugins in the general config; more options config only (in the URL ignored with a warning, the channel plays), idle connections closed after 15 s, secrets masked in the debug log; `--ffmpeg-start-at-zero` and `--hls-segment-stream-data` work; Python 3 only; merged short options (`-4lnone`) checked as well; TCP keepalive ends the stream of a vanished player; offline clip with the index in front (faststart) |
+| 1.8.7 | streamlink 8: plugin options with lazy plugin loading, sideloaded plugins; options removed in streamlink 7 mapped, new ones (`stream-segmented-*`, `http-cookies-file`, `ffmpeg-*`); `file://` refused, file options of URLs ignored; connection reset counts as player disconnect; log file with times and one result line per request; options always parsed (without a config file there were no streams); `--default-stream`; no offline clip in the middle of a running stream; restart while streaming; pidfile checks; options of all plugins in the general config; more options config only (in the URL ignored with a warning, the channel plays), idle connections closed after 15 s, secrets masked in the debug log; `--ffmpeg-start-at-zero` and `--hls-segment-stream-data` work; Python 3 only; merged short options (`-4lnone`) checked as well; TCP keepalive ends the stream of a vanished player; offline clip with the index in front (faststart); arguments of a newer sideloaded version of a built-in plugin; an option error in the URL keeps the config files; config errors at the start in the log |
 | 1.8.5 | not used (the number of the OpenPLi variant) |
 | 1.8.4 | streamlink 6 (2024) |
 | 1.8.3 | new `resolve_url` API of streamlink (2021) |

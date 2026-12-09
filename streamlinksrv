@@ -60,7 +60,7 @@ O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 LOGGER = logging.getLogger("streamlink.streamlinksrv")
 STREAM_SYNONYMS = ["best", "worst", "best-unfiltered", "worst-unfiltered"]
 PARSER = None
-PLUGIN_ARGS = set()  # plugins whose arguments are already in PARSER
+PLUGIN_ARGS = set()  # plugin arguments (--twitch-low-latency) already in PARSER
 # masked in the debug log: headers, cookies and query parameters often carry tokens;
 # setup_plugin_args() adds the secret plugin arguments
 SENSITIVE_ARGS = {"--http-header", "--http-cookie", "--http-query-param", "--http-proxy", "--https-proxy"}
@@ -282,11 +282,22 @@ def setup_logging(level, logfile=None, console=False):
 
 
 def read_start_config():
-    """loglevel and logfile of the general config file, read once at the start."""
+    """loglevel, logfile and an error of the general config file, read once at the start.
+
+    The logging is not set up yet (it needs loglevel and logfile): an error comes back to be
+    logged afterwards, as a daemon stderr is /dev/null.
+    """
     for config_file in filter(os.path.isfile, CONFIG_FILES):
-        args, _ = PARSER.parse_known_args(["@" + config_file])
-        return args.loglevel, args.logfile
-    return None, None
+        PARSER.quiet = True
+        PARSER.failed = False
+        try:
+            args, _ = PARSER.parse_known_args(["@" + config_file])
+            error = f"{config_file}: {PARSER.last_error}" if PARSER.failed else None
+        finally:
+            PARSER.quiet = False
+            PARSER.failed = False
+        return args.loglevel, args.logfile, error
+    return None, None, None
 
 
 def send_headers(http, status=200, content_type="text/html"):
@@ -326,6 +337,7 @@ class ArgumentParser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         self.failed = False  # set by error(): argparse then returns all arguments as unknown
         self.quiet = False  # error() logs nothing (a check before the real parse)
+        self.last_error = None  # the message of the last error (secret values masked)
         super().__init__(*args, **kwargs)
 
     def convert_arg_line_to_args(self, line):
@@ -347,9 +359,10 @@ class ArgumentParser(argparse.ArgumentParser):
 
     def error(self, message):
         self.failed = True
+        # without the rejected value: it can be a secret (a header, a token)
+        self.last_error = re.sub(r"(invalid [\w ]*?value): .*", r"\1", message)
         if not self.quiet:
-            # without the rejected value: it can be a secret (a header, a token)
-            LOGGER.error(re.sub(r"(invalid [\w ]*?value): .*", r"\1", message))
+            LOGGER.error(self.last_error)
 
 
 def build_parser():
@@ -784,13 +797,20 @@ def setup_http_session(streamlink, args):
 
 
 def setup_plugin_args(pluginname, arguments):
-    """Adds the arguments of one plugin to the argument parser (once); notes its secret ones."""
-    if pluginname in PLUGIN_ARGS:
-        return
-    PLUGIN_ARGS.add(pluginname)
-    group = PARSER.add_argument_group(pluginname.capitalize())
+    """Adds the arguments of one plugin to the argument parser; notes its secret ones.
+
+    Checked per argument, not per plugin: a newer version of a built-in plugin in the plugins
+    folder may bring arguments the built-in one does not have.
+    """
+    group = None
     for parg in arguments or []:
         name = parg.argument_name(pluginname)
+        if name in PLUGIN_ARGS:
+            continue
+        # also when it fails: the warning comes once, not with every request
+        PLUGIN_ARGS.add(name)
+        if group is None:
+            group = PARSER.add_argument_group(pluginname.capitalize())
         try:
             group.add_argument(name, **parg.options)
         except argparse.ArgumentError as err:
@@ -832,7 +852,8 @@ def setup_plugin_options(plugin, args, pluginname):
         if parg.options.get("help") == argparse.SUPPRESS:
             continue
 
-        value = getattr(args, parg.namespace_dest(pluginname))
+        # the default when the argument could not be added (a name taken by another option)
+        value = getattr(args, parg.namespace_dest(pluginname), parg.default)
         values[parg.dest] = value
 
         # a set argument whose "requires" chain is broken: the plugin cannot use its arguments
@@ -866,17 +887,25 @@ def forbidden_url_args(arglist):
     parsed on their own, so argparse itself resolves every spelling it accepts: abbreviations
     (--ffmpeg-ffm), short options with the value attached or merged (-lnone, -4lnone).
     @file tokens (they would read arguments from a file) are removed from arglist.
+    When the URL arguments do not parse, nothing could be checked: all of them are removed
+    from arglist (fail closed), the config files still count.
     """
     names = [token for token in arglist if token.startswith("@")]
     arglist[:] = [token for token in arglist if not token.startswith("@")]
     dests = []
     actions = PARSER._option_string_actions
-    PARSER.quiet = True  # the errors are logged by the real parse in setup_args()
+    PARSER.quiet = True
+    PARSER.failed = False
     try:
         namespace, _ = PARSER.parse_known_args(list(arglist))
+        failed = PARSER.failed
     finally:
         PARSER.quiet = False
         PARSER.failed = False
+    if failed:
+        LOGGER.warning(f"Options of the URL ignored, {PARSER.last_error}: only the config files count")
+        arglist[:] = []
+        return names, dests
     for name in URL_FORBIDDEN_ARGS:
         action = actions.get(name)
         if action and getattr(namespace, action.dest, action.default) != action.default:
@@ -886,12 +915,21 @@ def forbidden_url_args(arglist):
 
 
 def setup_args(arglist, config_files=()):
-    """Parses the config files (first) and the URL arguments; errors are logged, not raised."""
-    for config_file in filter(os.path.isfile, config_files):
-        arglist.insert(0, "@" + config_file)
+    """Parses the config files (first) and the URL arguments; errors are logged, not raised.
+
+    argparse stops at an error: the arguments after it are lost. An error with URL arguments
+    (e.g. one that only fails together with the config files) parses the config files again
+    on their own, so their options (tokens, headers) still count.
+    """
+    # config_files: the plugin config first; the general one is read first, the plugin one wins
+    configs = ["@" + config_file for config_file in filter(os.path.isfile, config_files)][::-1]
 
     PARSER.failed = False
-    args, unknown = PARSER.parse_known_args(arglist)
+    args, unknown = PARSER.parse_known_args(configs + list(arglist))
+    if PARSER.failed and arglist:
+        LOGGER.warning("Options of the URL ignored after the error above: only the config files count")
+        PARSER.failed = False
+        args, unknown = PARSER.parse_known_args(configs)
 
     # after an error argparse returns all arguments as unknown: that is no second error
     if unknown and not PARSER.failed:
@@ -1192,7 +1230,7 @@ def start(console=False):
     global PARSER, LOGLEVEL, SESSION
     PARSER = build_parser()
     # loglevel= / logfile= of the config file: the init script passes no arguments
-    cfg_level, cfg_logfile = read_start_config()
+    cfg_level, cfg_logfile, cfg_error = read_start_config()
     LOGLEVEL = LOGLEVEL_CLI or cfg_level or DEFAULT_LEVEL
     if cfg_logfile and cfg_logfile.lower() == "none":
         logfile = None
@@ -1200,6 +1238,8 @@ def start(console=False):
         # manualstart: the console, and a file only when the config names one
         logfile = cfg_logfile or (None if console else LOGFILE)
     setup_logging(LOGLEVEL, logfile, console)
+    if cfg_error:
+        LOGGER.error(f"Config file {cfg_error} (the lines after it are not read)")
 
     # the options of all plugins, before a request reads a config file (it may hold any of them)
     with warnings.catch_warnings():

@@ -296,6 +296,28 @@ def stream_tests(tmp, mode, hls):
         finally:
             os.remove(late)
 
+        # a newer version of a built-in plugin put into the plugins folder: its new arguments work
+        over = os.path.join(tmp, "plugins", "twitch.py")
+        with open(over, "w") as f:
+            f.write(TEST_PLUGIN.replace("testargs", "twitch").replace("TestArgs", "TwitchNewer"))
+        try:
+            status, body = d.get(urllib.parse.quote(
+                "https://twitch.invalid/channel --twitch-base " + hls.rsplit("/", 1)[0], safe=":/?=&@,"))
+            check(f"[{mode}] sideloaded plugin overriding a built-in one, new arguments",
+                  status == 200 and quality_of(body) == "720", f"status {status}, got {quality_of(body)}")
+        finally:
+            os.remove(over)
+
+        # an invalid URL option: the URL options are ignored, the config files still count
+        # (config.testargs: the server and quality 360)
+        before = len(d.log())
+        status, body = d.get(urllib.parse.quote("https://testargs.invalid/channel --retry-open abc",
+                                                safe=":/?=&@,"))
+        log = d.log()[before:]
+        check(f"[{mode}] invalid URL option keeps the config files",
+              status == 200 and quality_of(body) == "360" and "ignored" in log,
+              f"status {status}, got {quality_of(body)}")
+
         log = d.log()
         check(f"[{mode}] one done line per request",
               log.count("Request done after") == log.count("Request from"),
@@ -432,6 +454,29 @@ def option_tests():
     except Exception as err:
         check("[options] file:// in the HTTP session refused", "not allowed" in str(err), repr(err))
 
+    # URL arguments that do not parse: none of them can be checked, all are dropped (fail closed)
+    arglist = mod.argsplit("--retry-open abc --ffmpeg-ffmpeg /bin/sh")
+    mod.forbidden_url_args(arglist)
+    check("[options] URL options with an error are all dropped", arglist == [], str(arglist))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = os.path.join(tmp, "config")
+        with open(cfg, "w") as f:
+            f.write("stream-timeout=77\nhttp-header=A=B\n")
+        # an error with the URL arguments: the config files still count, no URL option half applied
+        args = mod.setup_args(mod.argsplit("--hls-live-edge 5 --stream-timeout x"), config_files=[cfg])
+        check("[options] error in the URL options keeps the config files",
+              args.stream_timeout == 77.0 and args.http_header == [("A", "B")] and args.hls_live_edge != 5,
+              f"{args.stream_timeout} {args.http_header} {args.hls_live_edge}")
+
+        # an error in the config file at the start comes back for the log (no logging yet)
+        with open(cfg, "w") as f:
+            f.write("loglevel=debug\nstream-timeout=x\nlogfile=none\n")
+        mod.CONFIG_FILES = [cfg]
+        level, logfile, error = mod.read_start_config()
+        check("[options] config error at the start is reported", level == "debug" and error and cfg in error,
+              f"{level} {logfile} {error}")
+
 
 def main():
     global OFFLINE_DATA
@@ -451,7 +496,8 @@ def main():
             # an option of another plugin (twitch) before the last line: all lines must be read
             f.write("loglevel=debug\ntwitch-api-header=Authorization=OAuth secret123\nstream-timeout=60\n")
         with open(os.path.join(tmp, "config.testargs"), "w") as f:
-            f.write("testargs-quality=360\n")
+            # the URL of the plugin cases sets the server again (URL wins)
+            f.write(f"testargs-quality=360\ntestargs-base={base}\n")
         os.mkdir(os.path.join(tmp, "plugins"))
         with open(os.path.join(tmp, "plugins", "testargs.py"), "w") as f:
             f.write(TEST_PLUGIN)
